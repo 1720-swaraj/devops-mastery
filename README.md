@@ -189,6 +189,168 @@ Works like `.gitignore`, telling Docker which files to exclude **before** sendin
 7. **Q:** *"If we delete containers when updating apps, where does production database data go?"*  
    **A:** External persistent storage (**Docker Volumes** or managed databases)—never inside a container's ephemeral writable layer. *(Covered next in Lesson 5.)*
 
+# Stage 1 — Lessons 5 & 6: Storage Persistence & Docker Networking
+
+> **Environment:** WSL2 Ubuntu (`blackpanther`) | **User:** `devopslab`  
+> **Scope:** Named Volumes, Bind Mounts, `tmpfs`, Custom Bridge DNS, All 6 Network Drivers, and Principal-Level Interview Traps.
+
+---
+
+## Lesson 5 — Storage Persistence (Named Volumes vs. Bind Mounts vs. `tmpfs`)
+
+Containers have ephemeral writable layers (`overlay2`)—any data written inside them is permanently destroyed on `docker rm`. To persist database state or sync live code, mount storage outside the container's writable layer.
+
+### 1. The 3 Docker Mount Types
+| Mount Type | Host Location | Managed By | Survives `docker rm -f`? | Best Use Case |
+|---|---|---|---|---|
+| **Named Volume** | `/var/lib/docker/volumes/<name>/_data` | Docker daemon | **Yes** | Production databases (Postgres, MySQL, Redis) and persistent app state. |
+| **Bind Mount** | Any exact host path (e.g., `$(pwd)`) | Host OS / You | **Yes** | Local live-coding (edit files on host, see changes instantly inside container). |
+| **tmpfs** | Host **RAM** only (never touches disk) | Linux Kernel | **No** (wiped on stop) | Sensitive temporary data (secrets, session tokens, fast scratch caches). |
+
+### 2. Core Storage Commands
+```bash
+# Create, list, and inspect named volumes
+docker volume create app-data
+docker volume ls
+docker volume inspect app-data
+
+# Attach a Named Volume (plain name before the colon)
+docker run -d -p 8084:80 -v app-data:/usr/share/nginx/html --name vol-test-1 nginx:alpine
+
+# Attach a Bind Mount (absolute host path before the colon; $(pwd) expands to current dir)
+docker run -d -p 8085:80 -v $(pwd):/usr/share/nginx/html --name bind-test nginx:alpine
+
+# Read-Only Mount (:ro) — prevents the container from modifying mounted config files
+docker run -d -p 8086:80 -v $(pwd)/nginx.conf:/etc/nginx/conf.d/default.conf:ro nginx:alpine
+```
+
+### 3. Production Storage Nuances
+* **`--mount` vs. `-v`:** If a host folder does not exist, `-v` silently creates an empty root-owned directory; `--mount` fails loudly with an error (safer in scripts/production).
+* **Anonymous Volumes:** Official DB images declare `VOLUME` in their `Dockerfile`. Running them without `-v` creates an unnamed random-hash volume that can become orphaned and consume disk space.
+* **Always use absolute paths inside `docker exec`:** Writing `echo "B1" > index.html` from `/` writes to the container's ephemeral layer (`/index.html`), **not** into the mounted volume (`/usr/share/nginx/html/index.html`).
+
+### 4. Lesson 5 — Interviewer Traps
+1. **Q:** *"If I mount an empty Named Volume vs. an empty Bind Mount over `/usr/share/nginx/html`, do both hide Nginx's default `index.html`?"*  
+   **A:** **No.** Mounting a **brand-new empty Named Volume** over a non-empty container directory copies the container's existing files into the volume first. Mounting an **empty Bind Mount** immediately masks/hides the container's files (Nginx returns `403 Forbidden`).
+2. **Q:** *"Does `docker rm -f` or `docker system prune` wipe my Named Volumes?"*  
+   **A:** **No.** Docker protects persistent data by default. Volumes are only removed if you explicitly run `docker volume rm`, `docker volume prune`, or `docker system prune --volumes`.
+
+---
+
+## Lesson 6 — Docker Networking & Container-to-Container DNS
+
+Never hardcode container IP addresses (e.g., `172.17.0.2`)—they change whenever containers are recreated.
+
+### 1. Default `bridge` vs. Custom Bridge Network
+| Feature | Default `bridge` Network | Custom (User-Defined) Bridge Network |
+|---|---|---|
+| **When used** | `docker run` without `--network`. | `docker network create <name>` + `--network <name>`. |
+| **Container-to-container DNS** | **Disabled** (raw IPs only). | **Enabled automatically** via Docker's embedded DNS (`127.0.0.11`). |
+| **Isolation** | All default containers share one flat network. | Only containers on the same custom network can reach each other. |
+
+### 2. Core Networking Commands
+```bash
+# Create, list, inspect, and remove custom networks
+docker network create app-net
+docker network ls
+docker network inspect app-net
+docker network rm app-net
+
+# Attach containers to a custom network (no -p needed for internal traffic)
+docker run -d --network app-net --name web-server nginx:alpine
+docker run -dit --network app-net --name client-box alpine
+
+# Verify DNS resolution by container name from inside client-box
+docker exec -it client-box sh -c "ping -c 3 web-server && wget -qO- http://web-server"
+```
+
+### 3. All 6 Docker Network Drivers
+| Driver | Scope | How It Works | Real-World Use Case |
+|---|---|---|---|
+| **`bridge`** | Single host | Private virtual switch with NAT. Custom bridges add automatic DNS. | Default choice for standalone containers & `docker compose`. |
+| **`host`** | Single host | Removes network isolation; container binds directly to host IP & ports. | Ultra-low-latency apps, monitoring agents (Node Exporter), zero NAT overhead. |
+| **`none`** | Single host | Disables all external networking (loopback `127.0.0.1` only). | Air-gapped security for offline batch jobs or untrusted code. |
+| **`overlay`** | Multi-host | Distributed VXLAN network across multiple Docker hosts. | Docker Swarm clusters *(replaced by Kubernetes CNI like Calico/Cilium in modern prod)*. |
+| **`macvlan`** | Physical LAN | Assigns a real MAC address & LAN IP to each container. | Legacy apps requiring direct Layer-2 LAN presence without NAT. |
+| **`ipvlan`** | Physical LAN | Shares the host's MAC address while giving containers unique LAN IPs. | High-density data centers where switches block unknown MAC addresses. |
+
+### 4. Lesson 6 — Interviewer Traps
+1. **Q:** *"My Flask and Postgres containers are running on the same host with default `docker run`, so why can't Flask connect to `postgres:5432`?"*  
+   **A:** Both are on the **default `bridge` network**, which disables container DNS. Move both to a **custom bridge network** so Docker's embedded DNS (`127.0.0.11`) resolves container names.
+2. **Q:** *"Do I need `-p 5432:5432` on Postgres so my Flask container on the same custom network can reach it?"*  
+   **A:** **No—and you shouldn't in production.** `-p` exposes the database to the host/outside world. Containers on the same custom bridge network can already talk on all internal ports without `-p`.
+3. **Q:** *"What happens if you run two Nginx containers with `--network host`?"*  
+   **A:** Both share the host's network namespace and try to bind to host port `80`. The second container immediately crashes (`Exited`) with `Address in use`.
+
+# Docker Notes — Activating Python `venv` in a `Dockerfile`
+
+## 1. The Bug: Empty `/opt/venv/lib/python3.13/site-packages/`
+
+```dockerfile
+# BROKEN: pip installs into system Python, NOT /opt/venv
+FROM python:3.13-slim AS builder
+RUN python -m venv /opt/venv
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+```
+
+* **What goes wrong:** Creating `/opt/venv` does not automatically activate it. Without changing `PATH`, `RUN pip install` calls the **system `pip`** (`/usr/local/bin/pip`).
+* **Result:** Packages like `flask` are installed into `/usr/local/lib/python3.13/site-packages/`, while `/opt/venv/lib/python3.13/site-packages/` stays empty. When Stage 2 copies `/opt/venv`, the app fails with `ModuleNotFoundError`.
+
+---
+
+## 2. The Fix
+
+### Option A: Set `ENV PATH` (Recommended)
+```dockerfile
+FROM python:3.13-slim AS builder
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+```
+
+### Option B: Call the `venv` `pip` Binary Directly (Without `ENV`)
+```dockerfile
+FROM python:3.13-slim AS builder
+RUN python -m venv /opt/venv
+COPY requirements.txt .
+RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+```
+
+---
+
+## 3. Why `ENV PATH` Works (and Why `source activate` Fails)
+
+* **Fresh shell per `RUN`:** Every `RUN` instruction in a `Dockerfile` executes in a brand-new shell process. Running `RUN source /opt/venv/bin/activate` only activates the environment for that single line—it disappears before the next `RUN` starts.
+* **Persistent environment:** `ENV` persists across every subsequent `RUN`, `CMD`, and `docker exec` session in that stage/image.
+* **Left-to-right resolution:** Linux searches `PATH` from left to right and runs the **first** match:
+  * **Before `ENV`:** `/usr/local/bin` → `/usr/bin` → `/bin` (finds system `/usr/local/bin/pip`)
+  * **After `ENV`:** **`/opt/venv/bin`** → `/usr/local/bin` → `/usr/bin` → `/bin` (finds `/opt/venv/bin/pip` first)
+* **Keeping `:$PATH`:** Appending `:$PATH` preserves the default system directories so standard Linux commands (`ls`, `sh`, `rm`) continue to work.
+
+---
+
+## 4. Verification
+
+After rebuilding the image and running the container (`c1`), verify that packages were installed inside `/opt/venv`:
+
+```bash
+# Confirm Flask exists inside the venv's site-packages
+docker exec -it c1 ls /opt/venv/lib/python3.13/site-packages | grep -i flask
+
+# Expected output:
+# flask
+# flask-<version>.dist-info
+```
+
+Optional quick check to confirm `PATH` priority inside the container:
+
+```bash
+docker exec -it c1 sh -c 'echo $PATH && which python'
+# Expected: PATH starts with /opt/venv/bin: and which python returns /opt/venv/bin/python
+```   
+
 ---
 
 ## Progress Tracker
@@ -196,7 +358,7 @@ Works like `.gitignore`, telling Docker which files to exclude **before** sendin
 - [x] **Stage 1 — Lesson 1:** Container internals (namespaces/cgroups), `docker run` syntax, `CMD` vs `ENTRYPOINT`
 - [x] **Stage 1 — Lesson 2:** `docker exec`, `docker inspect`, Copy-on-Write & ephemeral storage
 - [x] **Stage 1 — Lesson 3:** Writing a `Dockerfile` from scratch (`FROM`, `WORKDIR`, `COPY`, `EXPOSE`, `docker build`, Cattle vs. Pets)
-- [ ] **Stage 1 — Lesson 4 (Theory done — hands-on drill next):** `RUN`, Layer Caching, and `.dockerignore`
-- [ ] **Stage 1 — Lesson 5:** Volumes & Bind Mounts (Storage Persistence)
-- [ ] **Stage 1 — Lesson 6:** Docker Networking & Container-to-Container DNS
+- [x] **Stage 1 — Lesson 4 (Theory done — hands-on drill next):** `RUN`, Layer Caching, and `.dockerignore`
+- [x] **Stage 1 — Lesson 5:** Volumes & Bind Mounts (Storage Persistence)
+- [x] **Stage 1 — Lesson 6:** Docker Networking & Container-to-Container DNS
 - [ ] **Stage 1 — Lesson 7:** Multi-Stage Builds, Non-Root Security & `docker compose`
