@@ -350,7 +350,192 @@ Optional quick check to confirm `PATH` priority inside the container:
 docker exec -it c1 sh -c 'echo $PATH && which python'
 # Expected: PATH starts with /opt/venv/bin: and which python returns /opt/venv/bin/python
 ```   
+# Stage 1 — Lesson 7 & Deployment Gauntlet: Multi-Stage Builds, Hardening & Docker Compose
 
+> **Environment:** WSL2 Ubuntu (`blackpanther`) | **User:** `devopslab`  
+> **Scope:** Reverse Proxy Architecture, Multi-Stage Non-Root `Dockerfile`, 3-Tier `compose.yaml`, Network Segmentation (`internal: true`), Healthcheck Readiness, `read_only: true` + `tmpfs`, `/run/secrets`, Resource Limits, and Deployment-Level Interview Traps.
+
+---
+
+## 1. Why Reverse Proxies & Docker Compose Exist
+
+### The Restaurant Analogy (30-Second Interview Answer)
+* **Backend API (`app` / Flask) = The Chef:** Built for business logic and database queries—not for handling thousands of slow client connections, TLS/SSL encryption, or direct internet attacks.
+* **Reverse Proxy (`proxy` / Nginx) = The Front-Desk Manager:** Sits at the public entrance (`8089:80`), buffers slow connections, terminates HTTPS, and forwards clean requests over a private internal network (`http://app:5000`).
+
+| Architecture | Pros | Cons |
+|---|---|---|
+| **Direct Access (No Proxy)**<br>`User -> Flask:5000` | Zero extra config; fast for local prototypes; fewer moving parts. | Exposes backend IP/port directly; weak concurrency; hard to manage SSL; cannot load-balance replicas. |
+| **Reverse Proxy Stack**<br>`User -> Nginx:80 -> Flask:5000` | Hides backend on private network; handles 10k+ concurrent connections; centralizes SSL; enables horizontal scaling. | Extra config file (`nginx.conf`); one extra hop; misconfigurations cause `502 Bad Gateway`. |
+
+---
+
+## 2. Production-Hardened `Dockerfile` (Multi-Stage + Non-Root + Read-Only Ready)
+
+```dockerfile
+# Stage 1: Builder (compilers, pip, and build caches stay here)
+FROM python:3.13-slim AS builder
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Stage 2: Minimal Runtime Image (shipped to production)
+FROM python:3.13-slim
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN useradd -m -u 1001 appuser
+WORKDIR /app
+COPY app.py .
+RUN chown -R appuser:appuser /app
+
+USER appuser
+EXPOSE 5000
+CMD ["python", "app.py"]
+```
+
+### Key Build & Security Rules
+* **Only the last `FROM` becomes the final image:** `docker images` lists only Stage 2 (~150–230 MB vs. ~1 GB for full Debian `python:3.13`). Stage 1 stays in `Build Cache` (`docker system df`).
+* **`PYTHONDONTWRITEBYTECODE=1`:** Prevents Python from trying to write `.pyc` files when the container runs with `read_only: true`.
+* **`USER appuser` (UID `1001`):** Drops `root` (UID `0`) privileges before `CMD` executes.
+
+---
+
+## 3. Production 3-Tier `compose.yaml` Reference
+
+```text
+Internet ──(8089:80)──▶ [ proxy (read_only) ]
+                               │
+                        (frontend-net)
+                               ▼
+                        [  app (healthy)   ] ◀── /run/secrets/app_token
+                               │
+                  (backend-net: internal: true)
+                               ▼
+                        [ redis (air-gapped) ]
+```
+
+```yaml
+services:
+  redis:
+    image: redis:alpine
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  app:
+    build: .
+    image: app:v1
+    read_only: true
+    tmpfs:
+      - /tmp
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - frontend-net
+      - backend-net
+    secrets:
+      - app_token
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.5"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 3s
+      timeout: 3s
+      retries: 3
+
+  proxy:
+    image: nginx:alpine
+    read_only: true
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - frontend-net
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "8089:80"
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+
+networks:
+  frontend-net:
+  backend-net:
+    internal: true
+
+secrets:
+  app_token:
+    file: ./api_token.txt
+```
+
+### 4 Production Code-Review Fixes Applied Above
+1. **No hardcoded `container_name`:** Hardcoding `container_name` breaks `docker compose up -d --scale app=3` with a naming collision. Let Compose auto-name replicas so internal DNS load-balances across `app`.
+2. **Accurate image tags:** `python:3.13-slim` is Debian-based, not Alpine—tag it `app:v1` or `app:slim` so teammates don't run `apk` commands against it.
+3. **`tmpfs: [/tmp]` on `read_only` Python apps:** Prevents crashes when libraries write temporary files while keeping the root filesystem immutable.
+4. **Strict 2-space YAML list indentation:** Every `-` item must be indented under its parent key (`networks:`, `ports:`, `volumes:`, `secrets:`) to pass strict CI/CD YAML linters.
+
+---
+
+## 4. Network Error Signatures & Essential Compose Commands
+
+### The 3 Network Error Signatures
+| Error Message | Root Cause |
+|---|---|
+| **`Connection refused`** | Host port is not open at all (`proxy` is stopped or `ports:` is missing). |
+| **`Connection reset by peer`** | Host port is open, but nothing inside the container is listening on the mapped target port (e.g., port mismatch `"8088:8088"` vs. `listen 80;` or Nginx crashed on startup). |
+| **`502 Bad Gateway`** | Nginx (`proxy`) is healthy and speaking HTTP, **but** cannot reach the upstream backend (`app:5000` crashed, wrong service name in `proxy_pass`, or Flask bound to `127.0.0.1` instead of `0.0.0.0`). |
+
+### Core `docker compose` CLI Commands
+```bash
+docker compose config                  # Validate YAML syntax & merged configuration
+docker compose up -d --build           # Build images, create networks, and start stack
+docker compose up -d --force-recreate  # Recreate containers (fixes stale single-file bind mount inodes)
+docker compose ps -a                   # Check container status and (healthy) state
+docker compose logs -f proxy           # Stream logs for a specific service
+docker compose exec app whoami         # Verify non-root execution (appuser)
+docker compose down                    # Stop and remove containers + auto-created networks
+```
+
+---
+
+## 5. Deployment-Level Interviewer Traps (Q&A)
+
+### Trap 1: `depends_on` vs. `condition: service_healthy`
+* **Q:** *"If I write `depends_on: [redis]` in `compose.yaml`, doesn't Docker already wait for Redis to be ready before starting Flask?"*
+* **A:** **No.** Plain `depends_on` only waits for the container's **PID 1 process to launch** (`Started`), not for Redis or a database inside it to bind its port or finish loading data into RAM. Adding `condition: service_healthy` forces Compose to wait until the `healthcheck` probe (`redis-cli ping`) actually returns exit code `0`.
+
+### Trap 2: `internal: true` Network vs. Published `ports:`
+* **Q:** *"Your `redis` container is attached ONLY to `backend-net` with `internal: true`. If a developer accidentally adds `ports: ["6379:6379"]` to `redis`, is it still protected from the outside world?"*
+* **A:** **No—and that is a critical security hole.** `internal: true` only blocks outbound internet routing and cross-network container traffic. Adding `ports:` creates an `iptables` DNAT rule directly on the host interface, exposing Redis to the outside world anyway. Never attach `ports:` to an internal data tier.
+
+### Trap 3: `environment:` Variables vs. Docker `secrets:`
+* **Q:** *"Why not just pass `API_TOKEN=prod-secret-9988` under `environment:` in `compose.yaml` instead of mounting `/run/secrets/app_token`?"*
+* **A:** Environment variables leak across multiple surfaces: anyone with `docker inspect` sees them in plain text, child processes inherit them automatically, crash logs often dump `os.environ`, and `ENV` instructions inside a `Dockerfile` remain baked into image layer history. Docker `secrets:` mounts a file inside an **in-memory `tmpfs` (`/run/secrets/...`)**—it never touches disk, never appears in `docker inspect`, and vanishes when the container stops.
+
+### Trap 4: `read_only: true` + `tmpfs` Forensics
+* **Q:** *"Why combine `read_only: true` with `tmpfs` (RAM) for `/var/cache/nginx` and `/tmp` instead of attaching a regular writable volume?"*
+* **A:** Two reasons: (1) **Zero persistence for attackers**—if an attacker exploits an app vulnerability and drops a payload into `/tmp`, restarting the container wipes RAM completely, whereas a persistent volume would retain the malicious file; (2) **I/O speed**—Nginx cache and PID files operate in memory with zero disk overhead.
+
+### Trap 5: `deploy.resources.limits` & OOM Exit Code `137`
+* **Q:** *"You capped `app` at `memory: 128M`. What happens if your Python code has a memory leak and tries to allocate 150 MB?"*
+* **A:** `memory: 128M` enforces a hard **Linux cgroup** limit. The moment the container crosses 128 MB, the kernel's **OOM (Out-Of-Memory) Killer** immediately terminates the process with exit code **`137`** (`128 + 9 SIGKILL`).
+
+### Trap 6: Read-Only Config Mounts (`:ro`) & Inode Staleness
+* **Q:** *"Why mount `./nginx.conf:/etc/nginx/conf.d/default.conf:ro`, and why might editing `nginx.conf` on the host not immediately appear inside a running container?"*
+* **A:** `:ro` prevents a compromised Nginx process from tampering with its own routing rules. Because Linux bind-mounts single files by **inode**, editors that save files via atomic rename create a new inode—requiring `docker compose restart proxy` or `docker compose up -d --force-recreate` to pick up the new inode.
 ---
 
 ## Progress Tracker
