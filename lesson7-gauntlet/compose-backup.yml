@@ -1,0 +1,65 @@
+services:
+  redis:
+    image: redis:alpine
+    networks:
+      - backend-net  
+    container_name: r1
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  app:
+    build: .
+    image: app:v1
+    networks:
+      - backend-net
+      - frontend-net  
+    container_name: a1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  proxy:
+    image: nginx:alpine
+    container_name: p1
+    networks:
+      - frontend-net  
+    ports:
+      - "8089:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      app:
+        condition: service_healthy
+
+networks:
+  backend-net:
+    internal: true  
+  frontend-net:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
