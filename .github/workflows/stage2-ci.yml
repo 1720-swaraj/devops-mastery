@@ -19,7 +19,7 @@ on:
 
 jobs:
   test:
-    runs_on: ubuntu-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v4
@@ -36,7 +36,7 @@ jobs:
         run: pytest stage2-lesson1-ci
 
    docker-build:
-     runs_on: ubuntu-latest
+     runs-on: ubuntu-latest
      needs: test
      steps:
        - name: Checkout Repo
