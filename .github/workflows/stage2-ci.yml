@@ -15,7 +15,7 @@ on:
     branches: [main]
     paths:
       - "stage2-lesson1-ci/**"
-      - ".github/workflows.stage2-ci.yml"
+      - ".github/workflows/stage2-ci.yml"
 
 jobs:
   test:
@@ -45,33 +45,6 @@ jobs:
        - name: Building docker image
          run: docker build -t app:v1 -t app:${{github.sha}} ./stage2-lesson1-ci
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Repo
-        uses: actions/checkout@v4 
-      
-      - name: Install python 3.13  
-        uses: actions/setup-python@v5
-        with: 
-          python-version: "3.13"
-
-      - name: Install dependencies using requirements.txt
-        run: pip install -r stage2-lesson1-ci/requirements.txt
-
-      - name: Runnig pytest file also
-        run: pytest stage2-lesson1-ci
-
-   docker-build:
-     runs-on: ubuntu-latest
-     needs: test
-     steps:
-       - name: Checkout Repo
-         uses: actions/checkout@v4
-
-       - name: Building docker image
-         run: docker build -t app:v1 -t app:${{github.sha}} ./stage2-lesson1-ci      
     
 
 
