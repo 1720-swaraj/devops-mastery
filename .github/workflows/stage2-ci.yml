@@ -3,11 +3,15 @@ name: Integrating stage 1 to stage 2 for trivy scan
 on:
   push:
     branches: [main]
+    paths: 
+      - "lesson7-gauntlet/**"
+      - ".github/workflows/stage2-ci.yml"
+
   pull_request:
     branches: [main]
-  paths:
-    - "lesson7-gauntlet/**"
-    - "./github/workflows/stage2-ci.yml"
+    paths:
+      - "lesson7-gauntlet/**"
+      - ".github/workflows/stage2-ci.yml"
 
 jobs:
   checkout-git:
