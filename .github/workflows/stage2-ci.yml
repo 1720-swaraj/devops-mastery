@@ -1,42 +1,31 @@
-name: Stage 2 CI pipeline
+name: Integrating stage 1 to stage 2 for trivy scan
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-    paths:
-      - "stage2-lesson1-ci/**"
-      - ".github/workflows/stage2-ci.yml"
+  paths:
+    - "lesson7-gauntlet/**"
+    - "./github/workflows/stage2-ci.yml"
 
 jobs:
-  test:
+  checkout-git:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repo
+      - name: Checkout Git
         uses: actions/checkout@v4
 
-      - name: Install python 3.13
+      - name: Install Python V 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.13"  
+      
+      - name: Install dependencies
+        run: |
+          pip install --no-cache-dir -r lesson7-gauntlet/requirements.txt  
 
-      - name: Install dependencies using requirements.txt
-        run: pip install -r stage2-lesson1-ci/requirements.txt
-
-      - name: Runnig pytest file also
-        run: pytest stage2-lesson1-ci
-
-  docker-build:
-    runs-on: ubuntu-latest
-    needs: test
-    steps:
-      - name: Checkout Repo
-        uses: actions/checkout@v4
-
-      - name: Building docker image
-        run: docker build -t app:v1 -t app:${{github.sha}} ./stage2-lesson1-ci
-
+      
     
 
 
